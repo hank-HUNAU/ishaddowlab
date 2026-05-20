@@ -374,6 +374,7 @@
     // Shadow recording state
     const SHADOW_RECORD_KEY = 'shadowRecordEnabled';
     const SHADOW_DELAY_KEY = 'shadowDelaySeconds';
+    const SHADOW_RECORDINGS_DB = 'nce_shadow_recordings_v1';
     let shadowRecordEnabled = localStorage.getItem(SHADOW_RECORD_KEY) === 'true';
     let shadowDelaySeconds = parseFloat(localStorage.getItem(SHADOW_DELAY_KEY)) || 1.0;
     if (!Number.isFinite(shadowDelaySeconds) || shadowDelaySeconds < 0.3 || shadowDelaySeconds > 3) {
@@ -386,6 +387,103 @@
     let streamRef = null;
     let recordBtnEl = null;
     let recordingIndicatorEl = null;
+    let recordingStartTime = 0;
+    let currentRecordingIdx = -1;
+
+    // IndexedDB for storing recordings
+    let recordingsDB = null;
+    let recordingsCache = {}; // lessonId_sentenceIdx -> { blobUrl, duration, score, timestamp }
+    let currentLessonRecordings = {};
+
+    function openRecordingsDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(SHADOW_RECORDINGS_DB, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains('recordings')) {
+            db.createObjectStore('recordings', { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = (e) => { resolve(e.target.result); };
+        req.onerror = (e) => { reject(e.target.error); };
+      });
+    }
+
+    async function loadLessonRecordings(lessonId) {
+      if (!recordingsDB) recordingsDB = await openRecordingsDB();
+      return new Promise((resolve) => {
+        const tx = recordingsDB.transaction('recordings', 'readonly');
+        const store = tx.objectStore('recordings');
+        const prefix = `${lessonId}_`;
+        const all = {};
+        const req = store.openCursor();
+        req.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (cursor) {
+            if (cursor.key.startsWith(prefix)) {
+              const shortKey = cursor.key.slice(prefix.length);
+              all[shortKey] = cursor.value;
+            }
+            cursor.continue();
+          } else {
+            resolve(all);
+          }
+        };
+        req.onerror = () => { resolve({}); };
+      });
+    }
+
+    async function saveRecording(lessonId, sentenceIdx, blob, duration, score) {
+      if (!recordingsDB) recordingsDB = await openRecordingsDB();
+      const id = `${lessonId}_${sentenceIdx}`;
+      return new Promise((resolve) => {
+        const tx = recordingsDB.transaction('recordings', 'readwrite');
+        const store = tx.objectStore('recordings');
+        store.put({ id, blob, duration, score, timestamp: Date.now() });
+        tx.oncomplete = () => { resolve(true); };
+        tx.onerror = () => { resolve(false); };
+      });
+    }
+
+    async function loadRecordingBlob(lessonId, sentenceIdx) {
+      if (!recordingsDB) recordingsDB = await openRecordingsDB();
+      const id = `${lessonId}_${sentenceIdx}`;
+      return new Promise((resolve) => {
+        const tx = recordingsDB.transaction('recordings', 'readonly');
+        const store = tx.objectStore('recordings');
+        const req = store.get(id);
+        req.onsuccess = () => {
+          if (req.result && req.result.blob) {
+            resolve(req.result);
+          } else {
+            resolve(null);
+          }
+        };
+        req.onerror = () => { resolve(null); };
+      });
+    }
+
+    function clearRecordingsCache() {
+      Object.values(currentLessonRecordings).forEach(r => {
+        if (r && r.blobUrl) URL.revokeObjectURL(r.blobUrl);
+      });
+      currentLessonRecordings = {};
+    }
+
+    function calculateFluencyScore(recordingDuration, sentenceDuration) {
+      if (!sentenceDuration || sentenceDuration <= 0) return 0;
+      const ratio = recordingDuration / sentenceDuration;
+      // Perfect score when ratio is 1.0, decreasing as ratio deviates
+      const score = Math.max(0, Math.round((1 - Math.abs(1 - ratio)) * 100));
+      return score;
+    }
+
+    function getScoreLabel(score) {
+      if (score >= 85) return { text: '优秀', color: '#22c55e' };
+      if (score >= 70) return { text: '良好', color: '#3b82f6' };
+      if (score >= 50) return { text: '一般', color: '#f59e0b' };
+      return { text: '需改进', color: '#ef4444' };
+    }
     let autoStopEnabled = localStorage.getItem(AUTO_STOP_ENABLED_KEY) === 'true';
     let autoStopCount = normalizeAutoStopCount(localStorage.getItem(AUTO_STOP_COUNT_KEY));
     let autoStopDraftEnabled = autoStopEnabled;
@@ -443,15 +541,29 @@
             recordingChunks.push(e.data);
           }
         };
-        mediaRecorder.onstop = () => {
+        mediaRecorder.onstop = async () => {
           const blob = new Blob(recordingChunks, { type: 'audio/webm' });
-          if (recordingBlobUrl) {
-            URL.revokeObjectURL(recordingBlobUrl);
+          const recordingDuration = (performance.now() - recordingStartTime) / 1000;
+          const sentenceIdx = currentRecordingIdx;
+
+          if (sentenceIdx >= 0 && items[sentenceIdx]) {
+            const sentenceDuration = items[sentenceIdx].end - items[sentenceIdx].start;
+            const score = calculateFluencyScore(recordingDuration, sentenceDuration);
+
+            await saveRecording(lessonId(), sentenceIdx, blob, recordingDuration, score);
+            currentLessonRecordings[sentenceIdx] = {
+              blobUrl: URL.createObjectURL(blob),
+              duration: recordingDuration,
+              score,
+              timestamp: Date.now()
+            };
+            updateSentenceFluencyUI(sentenceIdx, score);
           }
-          recordingBlobUrl = URL.createObjectURL(blob);
         };
         mediaRecorder.start();
         isRecording = true;
+        recordingStartTime = performance.now();
+        currentRecordingIdx = idx;
         recordBtnEl.classList.add('recording');
         showRecordingIndicator();
       } catch (err) {
@@ -478,14 +590,54 @@
       }
     }
 
-    function playRecording() {
-      if (!recordingBlobUrl) {
-        showNotification('没有录音记录');
+    async function playRecording(idx) {
+      const rec = currentLessonRecordings[idx];
+      if (!rec || !rec.blobUrl) {
+        showNotification('该句暂无录音');
         return;
       }
       audio.pause();
-      audio.src = recordingBlobUrl;
+      audio.src = rec.blobUrl;
       audio.play().catch(() => { });
+    }
+
+    function updateSentenceFluencyUI(idx, score) {
+      const sentenceEl = listEl.querySelector(`.sentence[data-idx="${idx}"]`);
+      if (!sentenceEl) return;
+
+      let badge = sentenceEl.querySelector('.fluency-badge');
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'fluency-badge';
+        sentenceEl.classList.add('has-recording');
+        const controls = sentenceEl.querySelector('.sentence-controls') || sentenceEl;
+        controls.appendChild(badge);
+      }
+      const label = getScoreLabel(score);
+      badge.textContent = `${label.text} ${score}`;
+      badge.style.color = label.color;
+    }
+
+    async function loadRecordingsForCurrentLesson() {
+      clearRecordingsCache();
+      const lid = lessonId();
+      currentLessonRecordings = await loadLessonRecordings(lid);
+
+      // Create blob URLs for cached recordings
+      for (const [idxStr, rec] of Object.entries(currentLessonRecordings)) {
+        if (rec.blob && !rec.blobUrl) {
+          rec.blobUrl = URL.createObjectURL(rec.blob);
+          delete rec.blob; // Don't keep both in memory
+        }
+      }
+
+      // Update UI for all sentences with recordings
+      for (const [idxStr, rec] of Object.entries(currentLessonRecordings)) {
+        const idx = parseInt(idxStr, 10);
+        if (Number.isFinite(idx)) {
+          updateSentenceFluencyUI(idx, rec.score);
+        }
+      }
     }
 
     // Record button click handler
@@ -830,6 +982,11 @@
       // Mode switch: clear schedule → refresh segment end → rebuild schedule
       clearAdvance(); isScheduling = false; scheduleTime = 0;
       if (idx >= 0 && idx < items.length) segmentEnd = endFor(items[idx]);
+
+      // 切换到跟读模式时加载录音
+      if (readMode === 'shadow' && shadowRecordEnabled && items && items.length > 0) {
+        loadRecordingsForCurrentLesson();
+      }
 
       // 切换到听写模式时初始化
       if (readMode === 'dictation' && items && items.length > 0) {
@@ -3010,6 +3167,17 @@
       }, 600);
     }
     listEl.addEventListener('click', e => {
+      // 检查是否点击了流畅度徽章（播放录音）
+      const fluencyBadge = e.target.closest('.fluency-badge');
+      if (fluencyBadge) {
+        e.preventDefault();
+        e.stopPropagation();
+        const sentence = fluencyBadge.closest('.sentence');
+        const clickedIdx = parseInt(sentence.dataset.idx, 10);
+        playRecording(clickedIdx);
+        return;
+      }
+
       // 检查是否点击了收藏按钮
       const favBtn = e.target.closest('.sentence-fav-btn');
       if (favBtn) {
@@ -3294,6 +3462,11 @@
       // 加载已显示的句子记录（听力模式）
       loadRevealedSentences();
       updateListenModeUI();
+
+      // 加载跟读录音和流畅度评分
+      if (readMode === 'shadow' && shadowRecordEnabled) {
+        loadRecordingsForCurrentLesson();
+      }
 
       // 听写模式：初始化
       if (readMode === 'dictation') {
