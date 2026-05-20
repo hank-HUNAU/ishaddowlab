@@ -198,6 +198,7 @@
     const dataExportBtn = qs('#dataExportBtn');
     const dataImportBtn = qs('#dataImportBtn');
     const dataImportFile = qs('#dataImportFile');
+    recordBtnEl = qs('#recordBtn');
 
     // --------------------------
     // 移动端浏览器：自动隐藏上下栏（非 PWA）
@@ -369,6 +370,22 @@
     if (!Object.prototype.hasOwnProperty.call(SHADOW_GAP_RATIOS, shadowGapMode)) shadowGapMode = 'medium';
     let shadowGapTimer = 0;
     let shadowAutoPause = false;
+
+    // Shadow recording state
+    const SHADOW_RECORD_KEY = 'shadowRecordEnabled';
+    const SHADOW_DELAY_KEY = 'shadowDelaySeconds';
+    let shadowRecordEnabled = localStorage.getItem(SHADOW_RECORD_KEY) === 'true';
+    let shadowDelaySeconds = parseFloat(localStorage.getItem(SHADOW_DELAY_KEY)) || 1.0;
+    if (!Number.isFinite(shadowDelaySeconds) || shadowDelaySeconds < 0.3 || shadowDelaySeconds > 3) {
+      shadowDelaySeconds = 1.0;
+    }
+    let mediaRecorder = null;
+    let recordingChunks = [];
+    let recordingBlobUrl = null;
+    let isRecording = false;
+    let streamRef = null;
+    let recordBtnEl = null;
+    let recordingIndicatorEl = null;
     let autoStopEnabled = localStorage.getItem(AUTO_STOP_ENABLED_KEY) === 'true';
     let autoStopCount = normalizeAutoStopCount(localStorage.getItem(AUTO_STOP_COUNT_KEY));
     let autoStopDraftEnabled = autoStopEnabled;
@@ -388,6 +405,98 @@
       try { localStorage.setItem(AUTO_STOP_ENABLED_KEY, autoStopEnabled.toString()); } catch (_) { }
       try { localStorage.setItem(AUTO_STOP_COUNT_KEY, String(autoStopCount)); } catch (_) { }
       resetAutoNextPlayedLessons();
+    }
+
+    // --------------------------
+    // Shadow Recording Functions
+    // --------------------------
+    function updateRecordBtnVisibility() {
+      if (!recordBtnEl) return;
+      const shouldShow = readMode === 'shadow' && shadowRecordEnabled;
+      recordBtnEl.hidden = !shouldShow;
+    }
+
+    function showRecordingIndicator() {
+      if (recordingIndicatorEl) return;
+      recordingIndicatorEl = document.createElement('div');
+      recordingIndicatorEl.className = 'recording-indicator';
+      recordingIndicatorEl.innerHTML = '<span class="rec-dot"></span> 录音中...';
+      document.body.appendChild(recordingIndicatorEl);
+    }
+
+    function hideRecordingIndicator() {
+      if (recordingIndicatorEl) {
+        recordingIndicatorEl.remove();
+        recordingIndicatorEl = null;
+      }
+    }
+
+    async function startRecording() {
+      if (isRecording || !recordBtnEl) return;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        streamRef = stream;
+        recordingChunks = [];
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            recordingChunks.push(e.data);
+          }
+        };
+        mediaRecorder.onstop = () => {
+          const blob = new Blob(recordingChunks, { type: 'audio/webm' });
+          if (recordingBlobUrl) {
+            URL.revokeObjectURL(recordingBlobUrl);
+          }
+          recordingBlobUrl = URL.createObjectURL(blob);
+        };
+        mediaRecorder.start();
+        isRecording = true;
+        recordBtnEl.classList.add('recording');
+        showRecordingIndicator();
+      } catch (err) {
+        console.error('[录音] 启动失败', err);
+        showNotification('无法访问麦克风，请检查权限');
+      }
+    }
+
+    function stopRecording() {
+      if (!isRecording || !mediaRecorder || mediaRecorder.state === 'inactive') return;
+      try {
+        mediaRecorder.stop();
+        isRecording = false;
+        if (streamRef) {
+          streamRef.getTracks().forEach(t => t.stop());
+          streamRef = null;
+        }
+        if (recordBtnEl) {
+          recordBtnEl.classList.remove('recording');
+        }
+        hideRecordingIndicator();
+      } catch (err) {
+        console.error('[录音] 停止失败', err);
+      }
+    }
+
+    function playRecording() {
+      if (!recordingBlobUrl) {
+        showNotification('没有录音记录');
+        return;
+      }
+      audio.pause();
+      audio.src = recordingBlobUrl;
+      audio.play().catch(() => { });
+    }
+
+    // Record button click handler
+    if (recordBtnEl) {
+      recordBtnEl.addEventListener('click', () => {
+        if (isRecording) {
+          stopRecording();
+        } else {
+          startRecording();
+        }
+      });
     }
 
     // 兼容旧版本：从旧的 loopMode 和 autoContinue 迁移
@@ -676,6 +785,16 @@
       if (gapShort) gapShort.checked = shadowGapMode === 'short';
       if (gapMedium) gapMedium.checked = shadowGapMode === 'medium';
       if (gapLong) gapLong.checked = shadowGapMode === 'long';
+
+      // Update recording toggle and delay slider
+      const shadowRecordToggle = document.getElementById('shadowRecordToggle');
+      const shadowDelayRow = document.getElementById('shadowDelayRow');
+      const shadowDelaySlider = document.getElementById('shadowDelaySlider');
+      const shadowDelayValue = document.getElementById('shadowDelayValue');
+      if (shadowRecordToggle) shadowRecordToggle.checked = shadowRecordEnabled;
+      if (shadowDelaySlider) shadowDelaySlider.value = shadowDelaySeconds;
+      if (shadowDelayValue) shadowDelayValue.textContent = shadowDelaySeconds.toFixed(1);
+      if (shadowDelayRow) shadowDelayRow.style.display = shadowRecordEnabled ? 'flex' : 'none';
     }
     reflectReadMode(); reflectFollowMode(); reflectAfterPlay(); reflectSkipIntro();
     reflectShadowSettings();
@@ -695,9 +814,16 @@
           el.style.display = '';
         });
       }
+
+      // Stop recording when switching away from shadow mode
+      if (readMode === 'shadow' && mode !== 'shadow' && isRecording) {
+        stopRecording();
+      }
+
       readMode = mode;
       try { localStorage.setItem(MODE_KEY, readMode); } catch (_) { }
       reflectReadMode();
+      updateRecordBtnVisibility();
       clearShadowGapTimer();
       shadowAutoPause = false;
       if (readMode === 'shadow') shadowRepeatRemaining = shadowRepeatTotal;
@@ -1215,6 +1341,39 @@
         shadowRepeatInput.value = val;
         setShadowRepeatCount(val);
       });
+    }
+
+    // Shadow recording toggle
+    const shadowRecordToggle = document.getElementById('shadowRecordToggle');
+    const shadowDelayRow = document.getElementById('shadowDelayRow');
+    const shadowDelaySlider = document.getElementById('shadowDelaySlider');
+    const shadowDelayValue = document.getElementById('shadowDelayValue');
+
+    if (shadowRecordToggle) {
+      shadowRecordToggle.checked = shadowRecordEnabled;
+      shadowRecordToggle.addEventListener('change', () => {
+        shadowRecordEnabled = shadowRecordToggle.checked;
+        try { localStorage.setItem(SHADOW_RECORD_KEY, shadowRecordEnabled.toString()); } catch (_) { }
+        if (shadowDelayRow) {
+          shadowDelayRow.style.display = shadowRecordEnabled ? 'flex' : 'none';
+        }
+        updateRecordBtnVisibility();
+      });
+    }
+
+    if (shadowDelaySlider) {
+      shadowDelaySlider.value = shadowDelaySeconds;
+      if (shadowDelayValue) shadowDelayValue.textContent = shadowDelaySeconds.toFixed(1);
+      shadowDelaySlider.addEventListener('input', () => {
+        shadowDelaySeconds = parseFloat(shadowDelaySlider.value);
+        if (shadowDelayValue) shadowDelayValue.textContent = shadowDelaySeconds.toFixed(1);
+        try { localStorage.setItem(SHADOW_DELAY_KEY, shadowDelaySeconds.toString()); } catch (_) { }
+      });
+    }
+
+    // Initialize delay row visibility
+    if (shadowDelayRow) {
+      shadowDelayRow.style.display = shadowRecordEnabled ? 'flex' : 'none';
     }
 
     // 自动跟随 Checkbox Sync
@@ -2457,7 +2616,16 @@
       const currentIdx = idx;
       const item = items[currentIdx];
       shadowRepeatRemaining = Math.max(0, shadowRepeatRemaining - 1);
-      const gapMs = Math.round(estimateShadowGapSeconds(item, endSnap) * 1000);
+
+      // Stop recording
+      if (shadowRecordEnabled) {
+        stopRecording();
+      }
+
+      // Use user-defined delay when recording is enabled, otherwise use estimated gap
+      const gapMs = shadowRecordEnabled
+        ? Math.round(shadowDelaySeconds * 1000)
+        : Math.round(estimateShadowGapSeconds(item, endSnap) * 1000);
 
       shadowAutoPause = true;
       audio.pause();
@@ -2577,6 +2745,11 @@
       segmentEnd = endFor(it);
       segmentStartWallclock = performance.now();
       highlight(i, manual);
+
+      // Start recording in shadow mode with recording enabled
+      if (readMode === 'shadow' && shadowRecordEnabled) {
+        startRecording();
+      }
 
       const cur = Math.max(0, audio.currentTime || 0);
       // 自动前进且"新起点过近"时，给极小前移，避免抖动
@@ -3181,8 +3354,13 @@
       subEl.textContent = String(err);
     });
 
-    window.addEventListener('pagehide', () => { pauseForNavigation(); });
-    window.addEventListener('beforeunload', () => { saveLastPos(); try { if (audioBlobUrl) URL.revokeObjectURL(audioBlobUrl); } catch (_) { } });
+    window.addEventListener('pagehide', () => { pauseForNavigation(); stopRecording(); });
+    window.addEventListener('beforeunload', () => {
+      saveLastPos();
+      stopRecording();
+      try { if (audioBlobUrl) URL.revokeObjectURL(audioBlobUrl); } catch (_) { }
+      try { if (recordingBlobUrl) URL.revokeObjectURL(recordingBlobUrl); } catch (_) { }
+    });
     window.addEventListener('hashchange', () => { window.scrollTo(0, 0); location.reload(); });
   });
 })();
