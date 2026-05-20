@@ -3,7 +3,7 @@
  * 缓存策略：核心文件缓存优先，音频网络优先
  */
 
-const CACHE_NAME = 'nce-flow-v1.7.9-stability1';
+const CACHE_NAME = 'ishadowlab-v2.0.0-shadowing';
 
 // 核心静态资源（预缓存）
 const PRECACHE_ASSETS = [

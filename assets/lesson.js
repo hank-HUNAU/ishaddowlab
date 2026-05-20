@@ -18,7 +18,19 @@
   const META_RE = /^\[(al|ar|ti|by):(.+)\]$/i;
 
 
-  async function fetchText(url) { const r = await fetch(url); if (!r.ok) throw new Error('Fetch failed ' + url); return await r.text(); }
+  async function fetchWithTimeout(url, timeoutMs = 15000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { signal: controller.signal });
+      if (!r.ok) throw new Error(`HTTP ${r.status}: ${url}`);
+      return await r.text();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchText(url) { return await fetchWithTimeout(url); }
 
   async function loadLrc(url) {
     const text = await fetchText(url);
